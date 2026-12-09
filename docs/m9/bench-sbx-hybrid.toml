@@ -1,0 +1,99 @@
+# M9 のベンチ用(sbx で隔離する版): bench-hybrid と同じ段階・同じ指示で、claude を Docker Sandboxes(sbx)の中で動かす。
+# implement のローカル AI は、手元の kojo が curl で問い合わせる(道具を持たないので、サンドボックスに入れなくてよい)。
+# 使い方は docs/M9.md の「sbx で隔離して回す」。対象リポジトリの .kojo/protocols/ に置く。
+
+name = "bench-sbx-hybrid"
+version = "0.1.0"
+
+# タスクを作ったとき(kojo new / kojo bench の各回)に、そのタスク専用のサンドボックスを作る。
+# 中に入るのはそのタスクの worktree だけ(ほかの回の worktree は見えない)。
+# 鍵は人が先に `sbx secret set anthropic`(--sandbox なし)で1回登録しておく。kojo は鍵を扱わない。
+setup_cmd = ["sbx", "--no-input", "create", "--name", "kojo-{{task}}",
+             "--static-mcp", "none", "--skills", "off", "claude", "{{worktree}}"]
+# kojo bench の各回の終わりに、サンドボックスを止める(消さない。消すのは人: `sbx rm`)。
+teardown_cmd = ["sbx", "--no-input", "stop", "kojo-{{task}}"]
+
+[[stage]]
+id = "spec"
+description = "仕様書を書く"
+agent = "claude-readonly"            # [agents] のどれを使うか
+prompt = "prompts/spec.md"           # AI に渡す指示の雛形
+outputs = ["SPEC.md"]                # この段階で必ず作られるべきファイル
+max_attempts = 2
+timeout_sec = 900
+
+[[stage]]
+id = "implement"
+agent = "local"                      # コード生成だけローカル AI(道具なし、JSON でファイルを返すだけ)
+prompt = "prompts/implement.md"
+inputs = ["SPEC.md"]                 # 前の段階から受け取るもの(これ以外の文脈は渡さない)
+context = ["src/", "Cargo.toml"]     # ローカル AI に見せる今のファイル(.gitignore されたものは入らない。合計 256 KiB まで)
+outputs = []
+gates = ["build", "test"]            # project.toml の [gates] の名前
+max_attempts = 3
+timeout_sec = 3600
+
+[[stage]]
+id = "review"
+agent = "reviewer"                   # 実装とは別の AI(または別の設定)
+prompt = "prompts/review.md"
+inputs = ["SPEC.md"]
+outputs = ["REVIEW.json"]
+verdict_file = "REVIEW.json"         # 判定ファイル(§6.3)
+max_attempts = 1
+timeout_sec = 1800
+
+# 共通の縛り(`claude --help` で名前を確認済み):
+#   --restricted              ユーザー/プロジェクト/ローカルの設定ファイルを無視、ファイル操作を作業ディレクトリに限定(§8)
+#   --safe-mode               CLAUDE.md・skills・プラグイン・フック・MCP を無効化(inputs 以外の文脈を渡さない)
+#   --permission-prompts none 許可確認が要る操作は自動で拒否
+#   MCP・スラッシュコマンドを使わせない、会話を保存しない
+#   --max-budget-usd 1        暴走の上限。この版のヘルプに --max-turns が無いため置き換えた
+# 注意: --restricted と --safe-mode の併用可否は M8 で人が起動して確認する。
+[agents.claude-readonly]
+kind = "command"
+# コードは変えないが、SPEC.md を書くために Write だけ持たせる(Edit は渡さない)。
+# 何を書き換えたかは、進行役が writable の検査と段階ごとのコミットで確かめる。
+cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "kojo-{{task}}",
+       "claude", "-p", "--restricted", "--safe-mode",
+       "--tools", "Read,Glob,Grep,Write", "--permission-mode", "acceptEdits",
+       "--permission-prompts", "none",
+       "--strict-mcp-config", "--disallowedTools", "mcp__*", "--disable-slash-commands",
+       "--no-session-persistence", "--max-budget-usd", "1", "--output-format", "json"]
+# 時間切れのとき: kojo は手元の sbx exec を止めるが、中の claude は残る(M8 の B-3 の 6 で確認)。
+# そのあとでサンドボックスごと止める。
+stop_cmd = ["sbx", "--no-input", "stop", "kojo-{{task}}"]
+
+[agents.claude-edit]
+kind = "command"
+# ファイルの読み書きだけ許す(シェル・Web は渡さない)。テストはゲートで進行役が実行する
+cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "kojo-{{task}}",
+       "claude", "-p", "--restricted", "--safe-mode",
+       "--tools", "Read,Edit,Write,Glob,Grep", "--permission-mode", "acceptEdits",
+       "--permission-prompts", "none",
+       "--strict-mcp-config", "--disallowedTools", "mcp__*", "--disable-slash-commands",
+       "--no-session-persistence", "--max-budget-usd", "1", "--output-format", "json"]
+# 時間切れのとき: kojo は手元の sbx exec を止めるが、中の claude は残る(M8 の B-3 の 6 で確認)。
+# そのあとでサンドボックスごと止める。
+stop_cmd = ["sbx", "--no-input", "stop", "kojo-{{task}}"]
+
+[agents.reviewer]
+kind = "command"
+# REVIEW.json を書くために Write だけ持たせる(Edit は渡さない)
+cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "kojo-{{task}}",
+       "claude", "-p", "--restricted", "--safe-mode",
+       "--tools", "Read,Glob,Grep,Write", "--permission-mode", "acceptEdits",
+       "--permission-prompts", "none",
+       "--strict-mcp-config", "--disallowedTools", "mcp__*", "--disable-slash-commands",
+       "--no-session-persistence", "--max-budget-usd", "1", "--output-format", "json"]
+# 時間切れのとき: kojo は手元の sbx exec を止めるが、中の claude は残る(M8 の B-3 の 6 で確認)。
+# そのあとでサンドボックスごと止める。
+stop_cmd = ["sbx", "--no-input", "stop", "kojo-{{task}}"]
+
+[agents.local]
+kind = "local-llm"                   # §6.5。道具を一切持たない、文字を返すだけの AI
+# llama-server の場合(model は不要):
+endpoint = "http://127.0.0.1:8080/v1/chat/completions"
+# Docker Model Runner の場合は、上の endpoint を消して次の2行にする(URL とモデル名は docs/M9.md の手順で確かめる。未確認):
+# endpoint = "http://localhost:12434/engines/v1/chat/completions"
+# model = "ai/qwen2.5-coder"

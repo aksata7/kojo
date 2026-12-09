@@ -1,0 +1,76 @@
+name = "basic"
+version = "0.1.0"
+
+[[stage]]
+id = "spec"
+description = "仕様書を書く"
+agent = "claude-readonly"            # [agents] のどれを使うか
+prompt = "prompts/spec.md"           # AI に渡す指示の雛形
+outputs = ["SPEC.md"]                # この段階で必ず作られるべきファイル
+approval = true                      # 人の承認が必要
+max_attempts = 2
+timeout_sec = 900
+
+[[stage]]
+id = "implement"
+agent = "claude-edit"
+prompt = "prompts/implement.md"
+inputs = ["SPEC.md"]                 # 前の段階から受け取るもの(これ以外の文脈は渡さない)
+outputs = []
+gates = ["build", "test"]            # project.toml の [gates] の名前
+max_attempts = 3
+timeout_sec = 3600
+
+[[stage]]
+id = "review"
+agent = "reviewer"                   # 実装とは別の AI(または別の設定)
+prompt = "prompts/review.md"
+inputs = ["SPEC.md"]
+outputs = ["REVIEW.json"]
+verdict_file = "REVIEW.json"         # 判定ファイル(§6.3)
+max_attempts = 1
+timeout_sec = 1800
+
+[[stage]]
+id = "accept"
+description = "人が証拠を見て受け入れる"
+approval = true
+
+# 共通の縛り(`claude --help` で名前を確認済み):
+#   --restricted              ユーザー/プロジェクト/ローカルの設定ファイルを無視、ファイル操作を作業ディレクトリに限定(§8)
+#   --safe-mode               CLAUDE.md・skills・プラグイン・フック・MCP を無効化(inputs 以外の文脈を渡さない)
+#   --permission-prompts none 許可確認が要る操作は自動で拒否
+#   MCP・スラッシュコマンドを使わせない、会話を保存しない
+#   --max-budget-usd 1        暴走の上限。この版のヘルプに --max-turns が無いため置き換えた
+# 注意: --restricted と --safe-mode の併用可否は M8 で人が起動して確認する。
+[agents.claude-readonly]
+kind = "command"
+# コードは変えないが、SPEC.md を書くために Write だけ持たせる(Edit は渡さない)。
+# 何を書き換えたかは、進行役が writable の検査と段階ごとのコミットで確かめる。
+cmd = ["claude", "-p", "--restricted", "--safe-mode",
+       "--tools", "Read,Glob,Grep,Write", "--permission-mode", "acceptEdits",
+       "--permission-prompts", "none",
+       "--strict-mcp-config", "--disallowedTools", "mcp__*", "--disable-slash-commands",
+       "--no-session-persistence", "--max-budget-usd", "1", "--output-format", "json"]
+
+[agents.claude-edit]
+kind = "command"
+# ファイルの読み書きだけ許す(シェル・Web は渡さない)。テストはゲートで進行役が実行する
+cmd = ["claude", "-p", "--restricted", "--safe-mode",
+       "--tools", "Read,Edit,Write,Glob,Grep", "--permission-mode", "acceptEdits",
+       "--permission-prompts", "none",
+       "--strict-mcp-config", "--disallowedTools", "mcp__*", "--disable-slash-commands",
+       "--no-session-persistence", "--max-budget-usd", "1", "--output-format", "json"]
+
+[agents.reviewer]
+kind = "command"
+# REVIEW.json を書くために Write だけ持たせる(Edit は渡さない)
+cmd = ["claude", "-p", "--restricted", "--safe-mode",
+       "--tools", "Read,Glob,Grep,Write", "--permission-mode", "acceptEdits",
+       "--permission-prompts", "none",
+       "--strict-mcp-config", "--disallowedTools", "mcp__*", "--disable-slash-commands",
+       "--no-session-persistence", "--max-budget-usd", "1", "--output-format", "json"]
+
+[agents.local]
+kind = "local-llm"                   # §6.5。道具を一切持たない、文字を返すだけの AI
+endpoint = "http://127.0.0.1:8080/v1/chat/completions"

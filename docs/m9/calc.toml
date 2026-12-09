@@ -1,0 +1,12 @@
+# M9 のベンチの例。対象リポジトリの .kojo/bench/calc.toml に置く(docs/M9.md)。
+# .kojo/ は git の対象外なので、隠しテスト(hidden/)は worktree に入らず、AI には見えない。
+name = "calc"
+repeat = 3
+protocols = ["bench-claude", "bench-hybrid"]
+hidden_timeout_sec = 600
+
+[[task]]
+id = "add"
+goal = "src/lib.rs に pub fn add(a: i64, b: i64) -> i64 と、オーバーフローしたら None を返す pub fn checked_add(a: i64, b: i64) -> Option<i64> を作り、単体テストを書く。"
+hidden_files = [{ from = "hidden/add.rs", to = "tests/hidden_add.rs" }]
+hidden_test = ["cargo", "test", "--offline", "--test", "hidden_add"]
