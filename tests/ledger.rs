@@ -340,7 +340,14 @@ fn status_lists_stale_worktrees_without_deleting() {
         s.contains(&format!("{}  (タスクは完了しています)", wt1.display())),
         "{s}"
     );
-    assert!(s.contains(&format!("git worktree remove {}", wt1.display())));
+    assert!(
+        s.contains(&format!(
+            "git -C {} worktree remove {}",
+            r.root.display(),
+            wt1.display()
+        )),
+        "{s}"
+    );
     assert!(
         !s.contains(&format!("{}  (", wt2.display())),
         "未完了のものは出さない: {s}"
@@ -654,4 +661,34 @@ fn failed_stop_cmd_on_resume_escalates() {
     assert_eq!(b.iter().filter(|e| **e == "attempt_started").count(), 1);
     let st = r.stage_state("0001", 1);
     assert!(st.to_string().contains("中断された試行 1"), "{st}");
+}
+
+#[test]
+fn stale_lists_escalated_and_protocol_cleanup_cmds() {
+    let r = Repo::new("lg_stale_cleanup", 1, false);
+    let p = r.root.join(".kojo/protocols/t.toml");
+    let proto = fs::read_to_string(&p).unwrap().replacen(
+        "version = \"0.1\"\n",
+        "version = \"0.1\"\ncleanup_cmds = [[\"sbx\", \"rm\", \"kojo-{{task}}\"], [\"echo\", \"{{worktree}}\"]]\n",
+        1,
+    );
+    fs::write(&p, proto).unwrap();
+    r.new_task("0001");
+    r.flag("fail-b");
+    assert_eq!(r.kojo(&["run", "0001"]).status.code(), Some(11));
+    let wt = worktree(&r, "0001");
+    let s = text(&r.kojo(&["status"]).stdout);
+    assert!(s.contains("エスカレーションで止まっています"), "{s}");
+    // 工程の片付けのあとに worktree の削除。置き換えが済んでいて、実行はしていない
+    let i_rm = s.find("    sbx rm kojo-0001\n").expect(&s);
+    let i_echo = s.find(&format!("    echo {}\n", wt.display())).expect(&s);
+    let i_git = s.find("worktree remove").expect(&s);
+    assert!(i_rm < i_echo && i_echo < i_git, "{s}");
+    assert!(wt.is_dir());
+
+    let out = r.kojo(&["status", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let c = &v["stale_worktrees"][0]["cleanup"];
+    assert_eq!(c[0], "sbx rm kojo-0001", "{v}");
+    assert_eq!(c.as_array().unwrap().len(), 3, "{v}");
 }

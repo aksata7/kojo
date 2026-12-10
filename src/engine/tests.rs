@@ -931,6 +931,43 @@ fn agent_argv_fills_task_before_worktree() {
     assert_eq!(got, ["at1b", "/w/{{task}}", "plain"]);
 }
 
+#[test]
+fn sandbox_name_differs_per_project_and_is_stable() {
+    let a = sandbox_name(
+        "t1",
+        Path::new("/h/.local/share/kojo/worktrees/a-11111111/t1"),
+    );
+    let b = sandbox_name(
+        "t1",
+        Path::new("/h/.local/share/kojo/worktrees/b-22222222/t1"),
+    );
+    assert_ne!(a, b, "別のプロジェクトの同じ id はぶつからない");
+    assert!(
+        a.starts_with("kojo-t1-") && a.len() == "kojo-t1-".len() + 8,
+        "{a}"
+    );
+    assert!(a[8..].bytes().all(|c| c.is_ascii_hexdigit()), "{a}");
+    // 値は固定(版が変わっても、作ったサンドボックスを同じ名前で指せること)
+    assert_eq!(
+        sandbox_name("t1", Path::new("/w")),
+        sandbox_name("t1", Path::new("/w"))
+    );
+    assert_eq!(sandbox_name("x", Path::new("")), "kojo-x-84222325");
+    // {{sandbox}} が埋まる。worktree のパスの中の {{sandbox}} は置き換えない
+    let got = agent_argv(
+        &["{{sandbox}}".into(), "{{worktree}}".into()],
+        "t1",
+        Path::new("/w/{{sandbox}}"),
+    );
+    assert_eq!(
+        got,
+        [
+            sandbox_name("t1", Path::new("/w/{{sandbox}}")),
+            "/w/{{sandbox}}".into()
+        ]
+    );
+}
+
 // --- stop_cmd(時間切れのあとの停止コマンド) ---
 
 /// 1段階。エージェントに stop_cmd(TOML の配列の中身)を付ける。

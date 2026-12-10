@@ -15,8 +15,13 @@ use crate::project::{Project, check_argv};
 
 /// 組み込みの標準工程。
 pub const BUILTIN_BASIC: &str = include_str!("../protocols/basic.toml");
+/// 組み込みの標準工程(既定): basic と同じ段階で、claude を sbx の中で動かす。
+pub const BUILTIN_SBX: &str = include_str!("../protocols/sbx.toml");
 
-const BUILTINS: &[(&str, &str)] = &[("basic", BUILTIN_BASIC)];
+/// `kojo new` で `--protocol` を省いたときの工程。
+pub const DEFAULT_PROTOCOL: &str = "sbx";
+
+const BUILTINS: &[(&str, &str)] = &[("basic", BUILTIN_BASIC), ("sbx", BUILTIN_SBX)];
 
 /// 組み込みの工程が参照する指示の雛形(パスは protocols/ からの相対)。
 const BUILTIN_PROMPTS: &[(&str, &str)] = &[
@@ -44,12 +49,16 @@ pub struct Protocol {
     #[serde(default)]
     pub agents: BTreeMap<String, Agent>,
     /// タスクを作ったとき(`kojo new` と `kojo bench`)に1回実行するコマンド(任意)。
-    /// 例: worktree を入れたサンドボックスを作る `sbx create --name kojo-{{task}} ... {{worktree}}`。
+    /// 例: worktree を入れたサンドボックスを作る `sbx create --name {{sandbox}} ... {{worktree}}`。
     #[serde(default)]
     pub setup_cmd: Option<Vec<String>>,
-    /// `kojo bench` の各回の終わりに実行するコマンド(任意)。例: `sbx stop kojo-{{task}}`。
+    /// `kojo bench` の各回の終わりに実行するコマンド(任意)。例: `sbx stop {{sandbox}}`。
     #[serde(default)]
     pub teardown_cmd: Option<Vec<String>>,
+    /// タスクが終わったあとの片付けのコマンド(任意)。kojo は実行せず、`kojo status` に表示するだけ。
+    /// 例: サンドボックスを消す `sbx rm {{sandbox}}`。
+    #[serde(default)]
+    pub cleanup_cmds: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -86,7 +95,7 @@ pub enum Agent {
     Command {
         cmd: Vec<String>,
         /// 時間切れでプロセスグループを止めたあとに実行するコマンド(任意)。
-        /// 例: サンドボックスの中に残ったプロセスを止める `sbx stop kojo-{{task}}`。
+        /// 例: サンドボックスの中に残ったプロセスを止める `sbx stop {{sandbox}}`。
         #[serde(default)]
         stop_cmd: Option<Vec<String>>,
     },
@@ -135,17 +144,20 @@ impl Loaded {
     }
 }
 
-/// コマンドの置き換えは {{task}} と {{worktree}} だけ。
+/// コマンドの置き換えは {{task}}・{{worktree}}・{{sandbox}} だけ。
 fn check_cmd_placeholders<'a>(
     what: &str,
     args: impl Iterator<Item = &'a String>,
     errs: &mut Vec<String>,
 ) {
     for a in args {
-        let rest = a.replace("{{task}}", "").replace("{{worktree}}", "");
+        let rest = a
+            .replace("{{task}}", "")
+            .replace("{{worktree}}", "")
+            .replace("{{sandbox}}", "");
         if rest.contains("{{") || rest.contains("}}") {
             errs.push(format!(
-                "{what} の {a:?} に未知の置き換えがあります(使えるのは {{{{task}}}} と {{{{worktree}}}} だけ)"
+                "{what} の {a:?} に未知の置き換えがあります(使えるのは {{{{task}}}}・{{{{worktree}}}}・{{{{sandbox}}}} だけ)"
             ));
         }
     }
@@ -180,6 +192,12 @@ impl Protocol {
                 check_argv(what, c, &mut errs);
                 check_cmd_placeholders(what, c.iter(), &mut errs);
             }
+        }
+
+        for (i, c) in self.cleanup_cmds.iter().enumerate() {
+            let what = format!("cleanup_cmds[{i}]");
+            check_argv(&what, c, &mut errs);
+            check_cmd_placeholders(&what, c.iter(), &mut errs);
         }
 
         for (name, agent) in &self.agents {
@@ -503,9 +521,30 @@ cmd = ["/bin/true"]
     }
 
     #[test]
-    fn m8_sbx_example_is_valid() {
-        let p = Protocol::parse(include_str!("../docs/m8/sbx.toml")).unwrap();
+    fn builtin_sbx_is_basic_in_a_sandbox() {
+        let p = Protocol::parse(BUILTIN_SBX).unwrap();
+        let basic = Protocol::parse(BUILTIN_BASIC).unwrap();
         assert_eq!(p.name, "sbx");
+        assert_eq!(DEFAULT_PROTOCOL, "sbx");
+        assert_eq!(p.stages, basic.stages, "段階は basic と同じ");
+        // タスクごとにサンドボックスを作り、片付けを案内する
+        let setup = p.setup_cmd.as_deref().unwrap();
+        assert_eq!(setup[..3], ["sbx", "--no-input", "create"]);
+        assert!(setup.windows(2).any(|w| w == ["--name", "{{sandbox}}"]));
+        assert_eq!(setup.last().unwrap(), "{{worktree}}");
+        assert_eq!(
+            p.cleanup_cmds.last().unwrap(),
+            &["sbx", "rm", "{{sandbox}}"]
+        );
+        // claude の引数は basic と同じ(前に sbx exec を付けただけ)
+        for (name, a) in &p.agents {
+            let (Agent::Command { cmd, .. }, Some(Agent::Command { cmd: orig, .. })) =
+                (a, basic.agents.get(name))
+            else {
+                continue;
+            };
+            assert_eq!(cmd[7..], orig[..], "{name}");
+        }
         // 全エージェントが sbx exec を前置きし、中で claude を起動する
         for (name, a) in &p.agents {
             let Agent::Command { cmd, .. } = a else {
@@ -520,7 +559,7 @@ cmd = ["/bin/true"]
                     "-i",
                     "-w",
                     "{{worktree}}",
-                    "kojo-{{task}}"
+                    "{{sandbox}}"
                 ]
             );
             assert_eq!(cmd[7], "claude", "{name}");
@@ -529,7 +568,7 @@ cmd = ["/bin/true"]
             };
             assert_eq!(
                 stop_cmd.as_deref(),
-                Some(&["sbx", "--no-input", "stop", "kojo-{{task}}"].map(String::from)[..]),
+                Some(&["sbx", "--no-input", "stop", "{{sandbox}}"].map(String::from)[..]),
                 "{name}"
             );
         }
@@ -597,14 +636,11 @@ cmd = ["/bin/true"]
                 &format!("cmd = [\"/bin/true\"]\nstop_cmd = {v}"),
             )
         };
-        let p = Protocol::parse(&with(r#"["sbx", "stop", "kojo-{{task}}"]"#)).unwrap();
+        let p = Protocol::parse(&with(r#"["sbx", "stop", "{{sandbox}}"]"#)).unwrap();
         let Agent::Command { stop_cmd, .. } = p.agents.values().next().unwrap() else {
             panic!()
         };
-        assert_eq!(
-            stop_cmd.as_deref().unwrap(),
-            ["sbx", "stop", "kojo-{{task}}"]
-        );
+        assert_eq!(stop_cmd.as_deref().unwrap(), ["sbx", "stop", "{{sandbox}}"]);
         // 書かなければ無し
         let p = Protocol::parse(FAKE).unwrap();
         assert!(matches!(
@@ -639,7 +675,7 @@ cmd = ["/bin/true"]
                 "bench-sbx-hybrid",
             ),
         ];
-        let sandbox = "kojo-{{task}}";
+        let sandbox = "{{sandbox}}";
         for (plain, sbx, name) in pairs {
             let a = Protocol::parse(plain).unwrap();
             let b = Protocol::parse(sbx).unwrap();
@@ -697,7 +733,7 @@ cmd = ["/bin/true"]
     fn example_names_match_file_names() {
         for (file, text) in [
             ("basic", include_str!("../protocols/basic.toml")),
-            ("sbx", include_str!("../docs/m8/sbx.toml")),
+            ("sbx", include_str!("../protocols/sbx.toml")),
             ("bench-claude", include_str!("../docs/m9/bench-claude.toml")),
             ("bench-hybrid", include_str!("../docs/m9/bench-hybrid.toml")),
             (

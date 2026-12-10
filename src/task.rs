@@ -95,6 +95,24 @@ pub fn run_hook(
     Ok(Some(run))
 }
 
+/// 工程に setup_cmd があるタスクで、準備(setup_cmd)が成功したか。記録帳の最後の `task_setup` を見る。
+/// setup_cmd が無い工程なら常に true。
+pub fn setup_ready(task_dir: &Path) -> Result<bool, String> {
+    if load_task_protocol(task_dir)?.setup_cmd.is_none() {
+        return Ok(true);
+    }
+    let text = match fs::read_to_string(crate::ledger::path(task_dir)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("記録帳を読めません: {e}")),
+    };
+    Ok(text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .rfind(|v| v["event"] == "task_setup")
+        .is_some_and(|v| v["ok"] == true))
+}
+
 /// `run_hook` の結果を、失敗ならエラーの文にする。
 pub fn hook_result(hook: Hook, r: Option<RunResult>) -> Result<(), String> {
     match r {
@@ -360,7 +378,28 @@ pub fn detail(repo_root: &Path, task_id: &str) -> Result<String, String> {
         }
         s.push('\n');
     }
+    if state
+        .stages()
+        .iter()
+        .all(|e| e.state() == &StageState::Done)
+    {
+        s.push('\n');
+        s.push_str(&merge_hint(&state.branch));
+    }
     Ok(s)
+}
+
+/// 完了したタスクを取り込む手順(kojo は実行しない。マージするのは人)。
+pub fn merge_hint(branch: &str) -> String {
+    let b = shell_line(&[branch.to_string()]);
+    format!(
+        "取り込む手順(元のリポジトリで。kojo はマージしません):\n  \
+         git log --oneline HEAD..{b}     # 入るコミット\n  \
+         git diff HEAD...{b}             # 中身\n  \
+         git merge {b}\n\
+         マージしたら、手元でもビルドとテストを(ほかのタスクと合わせた結果は、kojo のゲートを通っていません)。\n\
+         片付けは kojo status に出ます\n"
+    )
 }
 
 /// 試行の回数を言葉にする(「1/2」だと「半分終わった」とも読めるため)。
@@ -451,7 +490,10 @@ pub fn list_json(repo_root: &Path, home: Option<&Path>) -> Result<serde_json::Va
     let stale: Vec<serde_json::Value> = match home {
         Some(h) => stale_worktrees(repo_root, h)?
             .into_iter()
-            .map(|(p, why)| serde_json::json!({"path": p, "reason": why}))
+            .map(|s| {
+                serde_json::json!({"path": s.path, "reason": s.reason,
+                                   "cleanup": s.cleanup.iter().map(|c| shell_line(c)).collect::<Vec<_>>()})
+            })
             .collect(),
         None => Vec::new(),
     };
@@ -568,8 +610,18 @@ pub fn detail_json(repo_root: &Path, task_id: &str) -> Result<serde_json::Value,
     }))
 }
 
-/// 不要になった worktree の一覧: タスクが無い、完了済み、却下済み。表示するだけで消さない。
-pub fn stale_worktrees(repo_root: &Path, home: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+/// 不要になった worktree。
+#[derive(Debug, Clone)]
+pub struct Stale {
+    pub path: PathBuf,
+    pub reason: String,
+    /// 片付けのコマンド(人が実行する)。工程の cleanup_cmds のあとに `git worktree remove`。
+    pub cleanup: Vec<Vec<String>>,
+}
+
+/// 不要になった worktree の一覧: タスクが無い、完了済み、却下済み、エスカレーションで止まった。
+/// 表示するだけで消さない。
+pub fn stale_worktrees(repo_root: &Path, home: &Path) -> Result<Vec<Stale>, String> {
     let base = worktree::base_dir(repo_root, home)?;
     let entries = match fs::read_dir(&base) {
         Ok(e) => e,
@@ -583,36 +635,92 @@ pub fn stale_worktrees(repo_root: &Path, home: &Path) -> Result<Vec<(PathBuf, St
             continue;
         }
         let id = e.file_name().to_string_lossy().into_owned();
-        let why = match task_dir(repo_root, &id)
-            .ok()
-            .map(|d| TaskState::load(&d.join("state.json")))
-        {
+        let dir = task_dir(repo_root, &id).ok();
+        let not_ready = dir
+            .as_ref()
+            .is_some_and(|d| d.join("state.json").is_file() && setup_ready(d) == Ok(false));
+        let why = match dir.as_ref().map(|d| TaskState::load(&d.join("state.json"))) {
             None | Some(Err(_)) => Some("対応するタスクがありません"),
+            Some(Ok(_)) if not_ready => {
+                Some("タスクの準備(setup_cmd)が成功していません(やり直すなら別の id で作り直す)")
+            }
             Some(Ok(st)) => {
+                let any = |f: fn(&StageState) -> bool| st.stages().iter().any(|s| f(s.state()));
                 if st.stages().iter().all(|s| s.state() == &StageState::Done) {
                     Some("タスクは完了しています")
-                } else if st
-                    .stages()
-                    .iter()
-                    .any(|s| matches!(s.state(), StageState::Rejected { .. }))
-                {
+                } else if any(|s| matches!(s, StageState::Rejected { .. })) {
                     Some("タスクは却下されています")
+                } else if any(|s| matches!(s, StageState::Escalated { .. })) {
+                    Some("タスクはエスカレーションで止まっています(やり直すなら別の id で作り直す)")
                 } else {
                     None
                 }
             }
         };
-        if let Some(w) = why {
-            out.push((path, w.to_string()));
-        }
+        let Some(w) = why else { continue };
+        // 工程の片付け(例: サンドボックスを消す)。タスクのコピーが読めなければ省く
+        // 準備に失敗したタスクのサンドボックスは、このタスクが作ったものではないかもしれないので出さない
+        let mut cleanup: Vec<Vec<String>> = dir
+            .as_ref()
+            .filter(|_| !not_ready)
+            .and_then(|d| load_task_protocol(d).ok())
+            .map(|p| {
+                p.cleanup_cmds
+                    .iter()
+                    .map(|c| engine::agent_argv(c, &id, &path))
+                    .collect()
+            })
+            .unwrap_or_default();
+        cleanup.push(vec![
+            "git".into(),
+            "-C".into(),
+            repo_root.to_string_lossy().into_owned(),
+            "worktree".into(),
+            "remove".into(),
+            path.to_string_lossy().into_owned(),
+        ]);
+        out.push(Stale {
+            path,
+            reason: w.to_string(),
+            cleanup,
+        });
     }
-    out.sort();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
+}
+
+/// 人がコピーして貼れる1行にする(空白などを含む引数は '...' で囲む)。
+pub fn shell_line(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| {
+            let plain = !a.is_empty()
+                && a.chars()
+                    // { } , はシェル(fish・bash)の波かっこ展開になるので、含めない
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./:=@+%".contains(c));
+            if plain {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_line_quotes_only_when_needed() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(shell_line(&v(&["sbx", "rm", "kojo-a1"])), "sbx rm kojo-a1");
+        assert_eq!(
+            shell_line(&v(&["git", "-C", "/a b/c", "x", "it's", ""])),
+            "git -C '/a b/c' x 'it'\\''s' ''"
+        );
+        assert_eq!(shell_line(&v(&["rm", "/a{b,c}"])), "rm '/a{b,c}'");
+    }
 
     #[test]
     fn attempts_text_by_state() {

@@ -42,6 +42,8 @@ pub const USAGE: &str = "\
 使い方:
   kojo init                         .kojo/ を作る
   kojo new <task-id> [--protocol <名前>] --goal \"...\"
+                                    工程の既定は sbx(AI をサンドボックスで動かす)。
+                                    sbx を使わないなら --protocol basic
   kojo run <task-id>                止まるところまで進める
   kojo status [<task-id>] [--json]  状態を表示(--json: 画面用の JSON)
   kojo approve <task-id> <stage> [--by <name>] [--expect <digest>]
@@ -161,7 +163,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             let (p, o) = split_args(rest, &["protocol", "goal"])?;
             let p = expect_positional("new", p, 1, 1)?;
             let goal = take_opt(&o, "goal").ok_or("new: --goal が必要です")?;
-            let protocol = take_opt(&o, "protocol").unwrap_or_else(|| "basic".into());
+            let protocol = take_opt(&o, "protocol")
+                .unwrap_or_else(|| crate::protocol::DEFAULT_PROTOCOL.into());
             Ok(Command::New {
                 id: nonempty("task-id", p[0].clone())?,
                 protocol: nonempty("--protocol", protocol)?,
@@ -269,7 +272,7 @@ mod tests {
     fn new_ok_both_forms() {
         let want = Command::New {
             id: "0001".into(),
-            protocol: "basic".into(),
+            protocol: "sbx".into(),
             goal: "do it".into(),
         };
         assert_eq!(p(&["new", "0001", "--goal", "do it"]), Ok(want.clone()));
@@ -291,7 +294,7 @@ mod tests {
             p(&["new", "1", "--goal=a=b"]),
             Ok(Command::New {
                 id: "1".into(),
-                protocol: "basic".into(),
+                protocol: "sbx".into(),
                 goal: "a=b".into()
             })
         );

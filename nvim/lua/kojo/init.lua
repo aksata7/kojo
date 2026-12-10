@@ -285,7 +285,11 @@ function views.list(spec)
     vim.list_extend(lines, { "", "不要になった worktree(自動では消しません。消すのは人です):" })
     for _, s in ipairs(stale) do
       table.insert(lines, ("  %s  (%s)"):format(vim.fn.fnamemodify(s.path, ":~"), s.reason))
-      table.insert(lines, ('    git worktree remove "%s"'):format(s.path))
+      -- 片付けのコマンド(kojo が作った、そのまま貼れる1行)。古い kojo なら worktree の削除だけ
+      local cleanup = s.cleanup or { ("git worktree remove '%s'"):format(s.path) }
+      for _, c in ipairs(cleanup) do
+        table.insert(lines, "    " .. c)
+      end
     end
   end
   vim.list_extend(lines, { "", "<CR> 詳細  R 更新  q 閉じる" })

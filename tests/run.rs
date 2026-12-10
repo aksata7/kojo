@@ -166,6 +166,25 @@ fn run_all_stages_then_rerun_does_nothing() {
     assert!(text(&out.stdout).contains("0001") && text(&out.stdout).contains("完了"));
 }
 
+/// 完了したら、取り込む手順(git merge)を表示する。kojo 自身はマージしない。表示どおりに実行すれば入る。
+#[test]
+fn done_task_shows_merge_commands_that_work() {
+    let r = Repo::new("run_merge_hint", 2, false);
+    r.new_task("m1");
+    let out = r.kojo(&["run", "m1"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let o = text(&out.stdout);
+    assert!(o.contains("git log --oneline HEAD..kojo/m1"), "{o}");
+    assert!(o.contains("git merge kojo/m1"), "{o}");
+    assert!(!r.root.join("B.md").exists(), "kojo がマージした");
+    let detail = text(&r.kojo(&["status", "m1"]).stdout);
+    assert!(detail.contains("git merge kojo/m1"), "{detail}");
+
+    let m = r.sb.git(&r.root, &["merge", "-q", "--no-edit", "kojo/m1"]);
+    assert!(m.status.success(), "{}", text(&m.stderr));
+    assert_eq!(fs::read_to_string(r.root.join("B.md")).unwrap(), "impl\n");
+}
+
 #[test]
 fn protocol_change_after_new_has_no_effect() {
     let r = Repo::new("run_copy", 2, false);
@@ -356,4 +375,140 @@ fn status_reports_git_dir_of_untouched_worktree() {
     let gd = PathBuf::from(v["git_dir"].as_str().expect("git_dir"));
     assert!(gd.join("HEAD").is_file(), "{gd:?}");
     assert!(gd.starts_with(r.root.join(".git/worktrees")), "{gd:?}");
+}
+
+/// --protocol を省くと組み込みの sbx。kojo new でサンドボックスを作る(偽の sbx で確かめる)。
+#[test]
+fn default_protocol_is_sbx_and_creates_sandbox() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("run_default_sbx", 2, false);
+    let log = r.sb.dir.join("sbx-log");
+    let fake = r.sb.bin.join("sbx");
+    let script = |code: i32| {
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho 'sbx: something wrong' >&2\nexit {code}\n",
+            log.display()
+        )
+    };
+    fs::write(&fake, script(0)).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = r.kojo(&["new", "s1", "--goal", "g"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(r.state("s1")["protocol_name"], "sbx");
+    let wt = r.state("s1")["worktree"].as_str().unwrap().to_string();
+    let created = fs::read_to_string(&log).unwrap();
+    let name = created
+        .strip_prefix("--no-input create --name ")
+        .and_then(|r| r.split(' ').next())
+        .unwrap()
+        .to_string();
+    assert!(
+        name.starts_with("kojo-s1-") && name.len() == 16,
+        "{created}"
+    );
+    assert_eq!(
+        created,
+        format!("--no-input create --name {name} --static-mcp none --skills off claude {wt}\n")
+    );
+    assert!(text(&out.stdout).contains("setup_cmd: 成功"));
+
+    // sbx が失敗したら、basic を使う道を案内する
+    fs::write(&fake, script(3)).unwrap();
+    let out = r.kojo(&["new", "s2", "--goal", "g"]);
+    assert_eq!(out.status.code(), Some(1));
+    let e = text(&out.stderr);
+    assert!(
+        e.contains("--protocol basic") && e.contains("sbx secret set anthropic"),
+        "{e}"
+    );
+
+    // 準備に失敗したタスクは、kojo run しても AI を動かさずに止まる
+    fs::write(&fake, script(0)).unwrap();
+    fs::write(&log, "").unwrap();
+    let out = r.kojo(&["run", "s2"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("準備"), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(&log).unwrap(), "", "sbx exec を呼んだ");
+    // 片付けの一覧に出る。サンドボックスはこのタスクのものとは限らないので、sbx rm は出さない
+    let out = r.kojo(&["status"]);
+    let o = text(&out.stdout);
+    assert!(o.contains("準備(setup_cmd)が成功していません"), "{o}");
+    let s2 = o
+        .lines()
+        .skip_while(|l| !l.contains("/s2"))
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !s2.contains("sbx rm") && s2.contains("worktree remove"),
+        "{s2}"
+    );
+    r.sb.assert_no_ai_called();
+}
+
+/// 別のプロジェクトで同じタスク id を使っても、サンドボックスの名前はぶつからない。
+#[test]
+fn same_task_id_in_two_projects_gets_different_sandboxes() {
+    use std::os::unix::fs::PermissionsExt;
+    let a = Repo::new("run_sbx_a", 2, false);
+    let b = Repo::new("run_sbx_b", 2, false);
+    let mut names = Vec::new();
+    for r in [&a, &b] {
+        let log = r.sb.dir.join("sbx-log");
+        let fake = r.sb.bin.join("sbx");
+        fs::write(
+            &fake,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = r.kojo(&["new", "task-1", "--goal", "g"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let created = fs::read_to_string(&log).unwrap();
+        names.push(created.split(' ').nth(3).unwrap().to_string());
+    }
+    assert!(names[0].starts_with("kojo-task-1-"), "{names:?}");
+    assert_ne!(names[0], names[1]);
+}
+
+/// gate_prefix があれば、AI を動かす前に隔離(docker)が使えるかを試す。使えなければ止めて案内する。
+#[test]
+fn run_checks_gate_prefix_before_ai() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new("run_gate_check", 2, false);
+    fs::write(
+        r.root.join(".kojo/project.toml"),
+        "gate_prefix = [\"docker\", \"run\", \"img:1\"]\n\
+         [gates]\nbuild = [\"true\"]\ntest = [\"/bin/sh\", \"-c\", \"test -f B.md\"]\n",
+    )
+    .unwrap();
+    let log = r.sb.dir.join("docker-log");
+    let fake = r.sb.bin.join("docker");
+    // 偽の docker: 引数を記録し、"run img:1" を捨てて、残り(ゲートのコマンド)を実行する
+    let script = |code: i32| {
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nif [ {code} -ne 0 ]; then echo 'Unable to find image' >&2; exit {code}; fi\nshift 2\nexec \"$@\"\n",
+            log.display()
+        )
+    };
+    fs::write(&fake, script(125)).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    r.new_task("g1");
+
+    let out = r.kojo(&["run", "g1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    let e = text(&out.stderr);
+    assert!(
+        e.contains("docker pull img:1") && e.contains("Unable to find image"),
+        "{e}"
+    );
+    assert!(e.contains("gate_prefix = []"), "{e}");
+    assert_eq!(r.count("a"), 0, "隔離が使えないのに AI を動かした");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "run img:1 true\n");
+
+    // 使えるようになれば、そのまま進む
+    fs::write(&fake, script(0)).unwrap();
+    let out = r.kojo(&["run", "g1"]);
+    assert!(r.count("a") >= 1, "{}", text(&out.stderr));
 }

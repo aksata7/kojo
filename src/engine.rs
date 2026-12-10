@@ -1395,13 +1395,31 @@ pub fn collect_context(
     Ok(Context { text, files })
 }
 
-/// command エージェントの cmd の {{task}} と {{worktree}} を埋める(分離用の前置き、例: sbx exec)。
+/// command エージェントの cmd の {{task}}・{{worktree}}・{{sandbox}} を埋める(分離用の前置き、例: sbx exec)。
 /// task を先に埋める。task id に `{` は入らないので、埋めた値が再び置き換えられることはない。
 pub fn agent_argv(cmd: &[String], task: &str, worktree: &Path) -> Vec<String> {
     let wt = worktree.to_string_lossy();
+    let sandbox = sandbox_name(task, worktree);
+    // 置き換えた値の中は、もう一度置き換えない({{sandbox}} の値には波かっこが無いので先に)
     cmd.iter()
-        .map(|a| a.replace("{{task}}", task).replace("{{worktree}}", &wt))
+        .map(|a| {
+            a.replace("{{sandbox}}", &sandbox)
+                .replace("{{task}}", task)
+                .replace("{{worktree}}", &wt)
+        })
         .collect()
+}
+
+/// `{{sandbox}}` の値: `kojo-<task>-<worktree のパスの短いハッシュ>`。
+/// worktree のパスはリポジトリごとに違うので、別のプロジェクトで同じタスク id を使ってもぶつからない。
+/// ハッシュは FNV-1a(kojo の版や Rust の版が変わっても同じ値になるように、自前で計算する)。
+pub fn sandbox_name(task: &str, worktree: &Path) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in worktree.to_string_lossy().bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("kojo-{task}-{:08x}", h & 0xffff_ffff)
 }
 
 pub fn curl_argv(endpoint: &str, request: &Path) -> Vec<String> {

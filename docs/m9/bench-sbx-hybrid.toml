@@ -8,10 +8,10 @@ version = "0.1.0"
 # タスクを作ったとき(kojo new / kojo bench の各回)に、そのタスク専用のサンドボックスを作る。
 # 中に入るのはそのタスクの worktree だけ(ほかの回の worktree は見えない)。
 # 鍵は人が先に `sbx secret set anthropic`(--sandbox なし)で1回登録しておく。kojo は鍵を扱わない。
-setup_cmd = ["sbx", "--no-input", "create", "--name", "kojo-{{task}}",
+setup_cmd = ["sbx", "--no-input", "create", "--name", "{{sandbox}}",
              "--static-mcp", "none", "--skills", "off", "claude", "{{worktree}}"]
 # kojo bench の各回の終わりに、サンドボックスを止める(消さない。消すのは人: `sbx rm`)。
-teardown_cmd = ["sbx", "--no-input", "stop", "kojo-{{task}}"]
+teardown_cmd = ["sbx", "--no-input", "stop", "{{sandbox}}"]
 
 [[stage]]
 id = "spec"
@@ -54,7 +54,7 @@ timeout_sec = 1800
 kind = "command"
 # コードは変えないが、SPEC.md を書くために Write だけ持たせる(Edit は渡さない)。
 # 何を書き換えたかは、進行役が writable の検査と段階ごとのコミットで確かめる。
-cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "kojo-{{task}}",
+cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "{{sandbox}}",
        "claude", "-p", "--restricted", "--safe-mode",
        "--tools", "Read,Glob,Grep,Write", "--permission-mode", "acceptEdits",
        "--permission-prompts", "none",
@@ -62,12 +62,12 @@ cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "kojo-{{task}}",
        "--no-session-persistence", "--max-budget-usd", "1", "--output-format", "json"]
 # 時間切れのとき: kojo は手元の sbx exec を止めるが、中の claude は残る(M8 の B-3 の 6 で確認)。
 # そのあとでサンドボックスごと止める。
-stop_cmd = ["sbx", "--no-input", "stop", "kojo-{{task}}"]
+stop_cmd = ["sbx", "--no-input", "stop", "{{sandbox}}"]
 
 [agents.claude-edit]
 kind = "command"
 # ファイルの読み書きだけ許す(シェル・Web は渡さない)。テストはゲートで進行役が実行する
-cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "kojo-{{task}}",
+cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "{{sandbox}}",
        "claude", "-p", "--restricted", "--safe-mode",
        "--tools", "Read,Edit,Write,Glob,Grep", "--permission-mode", "acceptEdits",
        "--permission-prompts", "none",
@@ -75,12 +75,12 @@ cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "kojo-{{task}}",
        "--no-session-persistence", "--max-budget-usd", "1", "--output-format", "json"]
 # 時間切れのとき: kojo は手元の sbx exec を止めるが、中の claude は残る(M8 の B-3 の 6 で確認)。
 # そのあとでサンドボックスごと止める。
-stop_cmd = ["sbx", "--no-input", "stop", "kojo-{{task}}"]
+stop_cmd = ["sbx", "--no-input", "stop", "{{sandbox}}"]
 
 [agents.reviewer]
 kind = "command"
 # REVIEW.json を書くために Write だけ持たせる(Edit は渡さない)
-cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "kojo-{{task}}",
+cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "{{sandbox}}",
        "claude", "-p", "--restricted", "--safe-mode",
        "--tools", "Read,Glob,Grep,Write", "--permission-mode", "acceptEdits",
        "--permission-prompts", "none",
@@ -88,7 +88,7 @@ cmd = ["sbx", "--no-input", "exec", "-i", "-w", "{{worktree}}", "kojo-{{task}}",
        "--no-session-persistence", "--max-budget-usd", "1", "--output-format", "json"]
 # 時間切れのとき: kojo は手元の sbx exec を止めるが、中の claude は残る(M8 の B-3 の 6 で確認)。
 # そのあとでサンドボックスごと止める。
-stop_cmd = ["sbx", "--no-input", "stop", "kojo-{{task}}"]
+stop_cmd = ["sbx", "--no-input", "stop", "{{sandbox}}"]
 
 [agents.local]
 kind = "local-llm"                   # §6.5。道具を一切持たない、文字を返すだけの AI

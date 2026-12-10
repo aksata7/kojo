@@ -117,3 +117,61 @@ fn fake_claude_detector_works() {
     // 印ができたので、Drop で失敗しないよう印の名前を付け替えて退避する(削除はしない)。
     fs::rename(&sb.marker, sb.dir.join("detector-ok")).unwrap();
 }
+
+/// Rust のプロジェクト(Cargo.toml がある)では、ゲートを docker で隔離する設定を書く。
+#[test]
+fn init_in_rust_project_isolates_gates_in_docker() {
+    let sb = Sandbox::new("init_rust");
+    let repo = sb.git_repo("repo");
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let out = sb.kojo(&repo, &["init"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("docker pull rust:"));
+
+    let p = repo.join(".kojo/project.toml");
+    let v: toml::Table = toml::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    let pre: Vec<&str> = v["gate_prefix"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(pre[0], "docker");
+    let id = |f: &str| {
+        let o = std::process::Command::new("id").arg(f).output().unwrap();
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    };
+    let user = format!("{}:{}", id("-u"), id("-g"));
+    assert!(
+        pre.windows(2).any(|w| w == ["--user", user.as_str()]),
+        "{pre:?}"
+    );
+    assert!(
+        pre.windows(2).any(|w| w == ["--network", "none"]),
+        "{pre:?}"
+    );
+    assert!(v["gates"].get("test").is_some());
+
+    // 2 回目は上書きしない
+    fs::write(&p, "[gates]\nbuild = [\"true\"]\n").unwrap();
+    assert!(sb.kojo(&repo, &["init"]).status.success());
+    assert_eq!(
+        fs::read_to_string(&p).unwrap(),
+        "[gates]\nbuild = [\"true\"]\n"
+    );
+}
+
+/// Cargo.toml が無ければ、今までどおり雛形(隔離なし)。
+#[test]
+fn init_without_cargo_toml_writes_template() {
+    let sb = Sandbox::new("init_plain");
+    let repo = sb.git_repo("repo");
+    assert!(sb.kojo(&repo, &["init"]).status.success());
+    let v: toml::Table =
+        toml::from_str(&fs::read_to_string(repo.join(".kojo/project.toml")).unwrap()).unwrap();
+    assert!(v.get("gate_prefix").is_none());
+}

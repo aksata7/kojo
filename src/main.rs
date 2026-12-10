@@ -128,10 +128,62 @@ fn report(r: Result<(), String>) -> ExitCode {
 fn warn_if_gates_not_isolated(project: &project::Project) {
     if project.gate_prefix.is_empty() {
         eprintln!(
-            "注意: ゲートは隔離されずに、この PC の上で直接実行されます(.kojo/project.toml の gate_prefix が空)。\n      \
-             AI の書いたコード(build.rs・テストなど)が、あなたの権限で動きます。隔離のしかたは docs/gates.md"
+            "注意: ゲート(build・test など)は隔離されずに、この PC の上で直接実行されます(.kojo/project.toml の gate_prefix が空)。\n      \
+             AI の書いたコード(build.rs・テストなど)が、あなたの権限で動きます。AI 本体の隔離(工程 sbx)とは別の設定です。\n      \
+             隔離のしかたは docs/gates.md"
         );
     }
+}
+
+/// gate_prefix があれば、AI を動かす前に、前置きだけで `true` を実行して隔離が使えるかを確かめる。
+/// (docker が動いていない・イメージが無い、のまま進むと、最初のゲートで落ちて AI が無駄にやり直すため)
+fn check_gate_prefix(root: &std::path::Path, project: &project::Project) -> Result<(), String> {
+    if project.gate_prefix.is_empty() {
+        return Ok(());
+    }
+    let log = root.join(".kojo");
+    // 記録は毎回作り直す(runner は既存のファイルに書かない)
+    for f in ["gate-check.stdout", "gate-check.stderr"] {
+        match std::fs::remove_file(log.join(f)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{} を消せません: {e}", log.join(f).display()));
+            }
+            _ => {}
+        }
+    }
+    let argv = gate::gate_argv(&project.gate_prefix, &["true".to_string()], root);
+    let run = runner::run(&runner::Spec {
+        argv,
+        cwd: root.to_path_buf(),
+        env: None,
+        stdin: None,
+        stdout: log.join("gate-check.stdout"),
+        stderr: log.join("gate-check.stderr"),
+        timeout: std::time::Duration::from_secs(120),
+        pid_file: None,
+        kill_grace: std::time::Duration::from_secs(5),
+    })?;
+    if run.outcome.success() {
+        return Ok(());
+    }
+    let err = std::fs::read_to_string(log.join("gate-check.stderr")).unwrap_or_default();
+    let tail: Vec<&str> = err.lines().rev().take(3).collect();
+    let tail: Vec<&str> = tail.into_iter().rev().collect();
+    let image = project.gate_prefix.last().map(String::as_str).unwrap_or("");
+    let mut msg = format!(
+        "ゲートの隔離(.kojo/project.toml の gate_prefix)が動きません({:?})。AI は動かしていません。",
+        run.outcome
+    );
+    if !tail.is_empty() {
+        msg.push_str(&format!("\n  {}", tail.join("\n  ")));
+    }
+    if project.gate_prefix.first().map(String::as_str) == Some("docker") {
+        msg.push_str(&format!(
+            "\n  docker は動いていますか? イメージはありますか? 無ければ: docker pull {image}"
+        ));
+    }
+    msg.push_str("\n  隔離せずに進めるなら、project.toml を gate_prefix = [] に(AI の書いたコードが、この PC で直接動きます)");
+    Err(msg)
 }
 
 fn home() -> Option<std::path::PathBuf> {
@@ -161,8 +213,15 @@ fn cmd_new(id: &str, protocol: &str, goal: &str) -> Result<(), String> {
     )?;
     if r.is_some() {
         task::hook_result(task::Hook::Setup, r).map_err(|e| {
+            let hint = if protocol == "sbx" {
+                "\n工程 sbx は、AI を Docker Sandboxes(sbx)の中で動かします。sbx が入っていて、\
+                 `sbx secret set anthropic` で認証を登録してあるか確かめてください。\
+                 タスク id に _ や . は使えません。sbx を使わない場合は --protocol basic で作り直してください"
+            } else {
+                ""
+            };
             format!(
-                "{e}\nタスクは作られていますが、準備ができていません。原因を直して手で準備するか、別の id でタスクを作り直してください"
+                "{e}{hint}\nタスクは作られていますが、準備ができていません。原因を直して手で準備するか、別の id でタスクを作り直してください"
             )
         })?;
         println!("  setup_cmd: 成功");
@@ -176,8 +235,17 @@ fn cmd_run(id: &str) -> Result<ExitCode, String> {
     if !dir.is_dir() {
         return Err(format!("タスク {id:?} がありません"));
     }
+    if !task::setup_ready(&dir)? {
+        return Err(format!(
+            "タスク {id:?} は準備(工程の setup_cmd。例: サンドボックスの作成)が成功していません。AI は動かしていません。\n  \
+             原因: {}\n  \
+             原因を直してから、別の id でタスクを作り直してください(このタスクの片付けは kojo status に出ます)",
+            dir.join("hooks/setup.stderr").display()
+        ));
+    }
     let project = project::Project::load(&root)?;
     warn_if_gates_not_isolated(&project);
+    check_gate_prefix(&root, &project)?;
     let base_env: Vec<(String, String)> = std::env::vars().collect();
     let mut progress = |m: &str| eprintln!("{m}");
     let stop = engine::run_task(&mut engine::TaskRun {
@@ -190,6 +258,8 @@ fn cmd_run(id: &str) -> Result<ExitCode, String> {
     Ok(match stop {
         engine::RunStop::AllDone => {
             println!("完了しました");
+            let st = state::TaskState::load(&dir.join("state.json"))?;
+            print!("{}", task::merge_hint(&st.branch));
             ExitCode::from(EXIT_DONE)
         }
         engine::RunStop::AwaitingApproval { stage } => {
@@ -268,9 +338,11 @@ fn cmd_status(id: Option<&str>, json: bool) -> Result<(), String> {
                 let stale = task::stale_worktrees(&root, &h)?;
                 if !stale.is_empty() {
                     println!("\n不要になった worktree(自動では消しません。消すのは人です):");
-                    for (path, why) in stale {
-                        println!("  {}  ({why})", path.display());
-                        println!("    git worktree remove {}", path.display());
+                    for s in stale {
+                        println!("  {}  ({})", s.path.display(), s.reason);
+                        for c in &s.cleanup {
+                            println!("    {}", task::shell_line(c));
+                        }
                     }
                 }
             }
@@ -283,6 +355,7 @@ fn cmd_bench(file: &str) -> Result<(), String> {
     let root = init::repo_root()?;
     let project = project::Project::load(&root)?;
     warn_if_gates_not_isolated(&project);
+    check_gate_prefix(&root, &project)?;
     let base_env: Vec<(String, String)> = std::env::vars().collect();
     let mut progress = |m: &str| eprintln!("{m}");
     let r = bench::run(

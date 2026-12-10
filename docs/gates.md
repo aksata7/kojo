@@ -1,5 +1,7 @@
 # ゲートを隔離する(gate_prefix)
 
+**Rust のプロジェクト(最上位に `Cargo.toml` がある)では、`kojo init` が下の 2 の設定を自動で書きます**(`--user` には `id -u`:`id -g` の値が入ります)。人がするのは、イメージの取得(`docker pull rust:1.92-slim`)と、依存のクレートがあれば 1 だけです。`build` ゲートは clippy です(`kojo init` の設定。docker の中での clippy はまだ確かめていません。下の「確認済み」は `cargo build` だったときの記録)。`kojo run` と `kojo bench` は、AI を動かす前に、この前置きで `true` を実行して隔離が使えるかを試し、使えなければ止まります。
+
 この手順は **人が手で** 設定して確かめます。Claude Code(開発に使った AI)は `docker` を実行していません。
 
 **確認済み(docker、`rust:1.92-slim`。人が kojo を使わずに直接実行)**:
@@ -65,7 +67,7 @@ gate_prefix = ["docker", "run", "--rm", "-i", "--pull=never", "--network", "none
   "rust:1.92-slim"]
 
 [gates]
-build = ["cargo", "build", "--offline", "--locked"]
+build = ["cargo", "clippy", "--offline", "--locked", "--all-targets", "--", "-D", "warnings"]
 test  = ["cargo", "test", "--offline", "--locked"]
 ```
 
